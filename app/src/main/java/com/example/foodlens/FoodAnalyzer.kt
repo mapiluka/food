@@ -1,0 +1,213 @@
+package com.example.foodlens
+
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** 분석 실패(키 오류, 무료 한도 초과, 차단된 응답 등). message 는 화면에 그대로 표시됩니다. */
+class AnalysisException(message: String) : Exception(message)
+
+/**
+ * 음식 사진(JPEG)을 Gemini API(무료 등급)에 보내 열량·영양 성분 추정치를 받아옵니다.
+ * 별도 라이브러리 없이 REST 로 직접 호출합니다.
+ * 네트워크 호출이 블로킹이므로 반드시 백그라운드 스레드(Dispatchers.IO)에서 호출하세요.
+ */
+class FoodAnalyzer(
+    private val apiKey: String,
+    private val model: String = DEFAULT_MODEL,
+    private val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta",
+) {
+
+    fun analyze(jpegBytes: ByteArray): NutritionResult {
+        val body = JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT))))
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put(
+                            "parts",
+                            JSONArray()
+                                .put(
+                                    JSONObject().put(
+                                        "inlineData",
+                                        JSONObject()
+                                            .put("mimeType", "image/jpeg")
+                                            .put("data", Base64.getEncoder().encodeToString(jpegBytes)),
+                                    )
+                                )
+                                .put(JSONObject().put("text", "이 사진의 음식을 분석해 주세요.")),
+                        )
+                ),
+            )
+            // 응답을 아래 JSON 스키마로 강제 → 파싱 실패 걱정 없이 바로 화면에 표시
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("responseMimeType", "application/json")
+                    .put("responseJsonSchema", JSONObject(RESULT_SCHEMA)),
+            )
+
+        val connection = (URL("$baseUrl/models/$model:generateContent").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 90_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+        try {
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+
+            val status = connection.responseCode
+            val text = (if (status in 200..299) connection.inputStream else connection.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                .orEmpty()
+            if (status !in 200..299) throw AnalysisException(describeHttpError(status, text))
+            return parseResult(extractText(text))
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    companion object {
+        /** 항상 최신 Flash 모델을 가리키는 별칭. local.properties 의 GEMINI_MODEL 로 바꿀 수 있습니다. */
+        const val DEFAULT_MODEL = "gemini-flash-latest"
+
+        private val SYSTEM_PROMPT = """
+            당신은 음식 사진을 보고 열량과 영양 성분을 추정하는 영양 분석가입니다.
+
+            사진에 보이는 음식을 식별하고, 접시·그릇·수저 등 크기를 가늠할 수 있는 단서를 이용해
+            사진에 담긴 분량 전체의 무게와 영양 성분을 추정하세요. 여러 음식이 함께 있으면
+            (예: 밥, 국, 반찬) items 에 각각 나누어 적고, total 은 그 합계로 채웁니다.
+            한식 등 지역 음식은 그 음식의 일반적인 조리법(기름, 양념, 육수)을 기준으로 계산하세요.
+
+            사용자는 한국어 화면에서 결과를 보므로 dish_name, serving_description, 각 item 의 name,
+            notes 는 한국어로 작성합니다. notes 에는 추정의 근거가 된 가정이나 수치가 크게 달라질 수 있는
+            요인(예: 숨겨진 재료, 소스 양)을 한두 문장으로 적으세요. 분량이나 재료가 불확실하면
+            confidence 를 낮추세요.
+
+            사진에 음식이 없으면 is_food 를 false 로, 수치는 모두 0 으로, items 는 빈 배열로 두고
+            notes 에 무엇이 보이는지 간단히 적으세요.
+        """.trimIndent()
+
+        private fun num(description: String) = mapOf("type" to "number", "description" to description)
+        private fun str(description: String) = mapOf("type" to "string", "description" to description)
+
+        private fun obj(properties: Map<String, Any>) = mapOf(
+            "type" to "object",
+            "properties" to properties,
+            "required" to properties.keys.toList(),
+            "additionalProperties" to false,
+        )
+
+        private val RESULT_SCHEMA: Map<String, Any> = obj(
+            mapOf(
+                "is_food" to mapOf("type" to "boolean"),
+                "dish_name" to str("음식 이름 (여러 음식이면 대표 이름, 예: '김치찌개 백반')"),
+                "serving_description" to str("사진 속 분량 설명, 예: '1인분 (약 450g)'"),
+                "total" to obj(
+                    mapOf(
+                        "calories_kcal" to num("총 열량 (kcal)"),
+                        "carbs_g" to num("탄수화물 (g)"),
+                        "protein_g" to num("단백질 (g)"),
+                        "fat_g" to num("지방 (g)"),
+                        "sugar_g" to num("당류 (g)"),
+                        "fiber_g" to num("식이섬유 (g)"),
+                        "sodium_mg" to num("나트륨 (mg)"),
+                    )
+                ),
+                "items" to mapOf(
+                    "type" to "array",
+                    "items" to obj(
+                        mapOf(
+                            "name" to str("개별 음식 이름"),
+                            "estimated_weight_g" to num("추정 무게 (g)"),
+                            "calories_kcal" to num("열량 (kcal)"),
+                            "carbs_g" to num("탄수화물 (g)"),
+                            "protein_g" to num("단백질 (g)"),
+                            "fat_g" to num("지방 (g)"),
+                        )
+                    ),
+                ),
+                "confidence" to mapOf("type" to "string", "enum" to listOf("low", "medium", "high")),
+                "notes" to str("추정의 가정과 주의점"),
+            )
+        )
+
+        private fun describeHttpError(status: Int, body: String): String {
+            val detail = runCatching { JSONObject(body).getJSONObject("error").getString("message") }.getOrNull()
+            return when (status) {
+                429 -> "무료 사용 한도를 초과했습니다. 잠시 후(또는 내일) 다시 시도해 주세요."
+                400, 401, 403 -> "요청이 거부되었습니다. API 키를 확인하세요. (${detail ?: "HTTP $status"})"
+                404 -> "모델을 찾을 수 없습니다. local.properties 의 GEMINI_MODEL 을 확인하세요. (${detail ?: "HTTP $status"})"
+                else -> "서버 오류가 발생했습니다. 잠시 후 다시 시도해 주세요. (${detail ?: "HTTP $status"})"
+            }
+        }
+
+        /** generateContent 응답에서 모델이 쓴 JSON 문자열만 꺼냅니다. */
+        internal fun extractText(responseBody: String): String {
+            val root = try {
+                JSONObject(responseBody)
+            } catch (e: Exception) {
+                throw IOException("서버 응답을 해석할 수 없습니다.", e)
+            }
+            val candidate = root.optJSONArray("candidates")?.optJSONObject(0)
+                ?: throw AnalysisException("이 사진은 분석할 수 없습니다. 다른 사진으로 시도해 주세요.")
+            if (candidate.optString("finishReason") == "MAX_TOKENS") {
+                throw AnalysisException("응답이 중간에 잘렸습니다. 다시 시도해 주세요.")
+            }
+            val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
+            val text = buildString {
+                for (i in 0 until (parts?.length() ?: 0)) {
+                    val part = parts!!.getJSONObject(i)
+                    // 모델의 사고 과정(thought)은 건너뛰고 최종 답만 사용
+                    if (!part.optBoolean("thought", false)) append(part.optString("text"))
+                }
+            }
+            if (text.isBlank()) throw AnalysisException("이 사진은 분석할 수 없습니다. 다른 사진으로 시도해 주세요.")
+            return text
+        }
+
+        internal fun parseResult(json: String): NutritionResult {
+            val root = JSONObject(json)
+            val total = root.getJSONObject("total")
+            val itemsJson = root.getJSONArray("items")
+            return NutritionResult(
+                isFood = root.getBoolean("is_food"),
+                dishName = root.getString("dish_name"),
+                servingDescription = root.getString("serving_description"),
+                total = Nutrients(
+                    caloriesKcal = total.getDouble("calories_kcal"),
+                    carbsG = total.getDouble("carbs_g"),
+                    proteinG = total.getDouble("protein_g"),
+                    fatG = total.getDouble("fat_g"),
+                    sugarG = total.getDouble("sugar_g"),
+                    fiberG = total.getDouble("fiber_g"),
+                    sodiumMg = total.getDouble("sodium_mg"),
+                ),
+                items = (0 until itemsJson.length()).map { i ->
+                    val item = itemsJson.getJSONObject(i)
+                    FoodItem(
+                        name = item.getString("name"),
+                        estimatedWeightG = item.getDouble("estimated_weight_g"),
+                        caloriesKcal = item.getDouble("calories_kcal"),
+                        carbsG = item.getDouble("carbs_g"),
+                        proteinG = item.getDouble("protein_g"),
+                        fatG = item.getDouble("fat_g"),
+                    )
+                },
+                confidence = when (root.getString("confidence")) {
+                    "high" -> Confidence.HIGH
+                    "medium" -> Confidence.MEDIUM
+                    else -> Confidence.LOW
+                },
+                notes = root.getString("notes"),
+            )
+        }
+    }
+}
