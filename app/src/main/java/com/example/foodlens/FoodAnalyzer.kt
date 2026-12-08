@@ -19,19 +19,47 @@ class FoodAnalyzer(
     private val apiKey: String,
     private val model: String = DEFAULT_MODEL,
     private val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta",
+    /** 서버가 붐빌 때 다시 시도하기 전 기다리는 시간 (시도할 때마다 2배) */
+    private val retryDelayMs: Long = 2_000,
 ) {
 
+    /**
+     * 사진을 분석합니다.
+     * Gemini 서버가 붐비면(HTTP 500/503) 잠시 기다렸다 다시 시도하고,
+     * 그래도 안 되면 더 가벼운 [FALLBACK_MODEL] 로 한 번 더 시도합니다.
+     */
     fun analyze(jpegBytes: ByteArray): NutritionResult {
-        // 1차: 모델의 "생각" 단계를 꺼서 빠르게 응답받기.
-        // 생각을 끌 수 없는 모델은 400 을 돌려주므로, 그때는 설정 없이 한 번 더 시도합니다.
-        var (status, text) = post(buildBody(jpegBytes, disableThinking = true))
-        if (status == 400) {
-            val retry = post(buildBody(jpegBytes, disableThinking = false))
-            status = retry.first
-            text = retry.second
+        var first: Pair<Int, String>? = null
+        for (currentModel in listOf(model, FALLBACK_MODEL).distinct()) {
+            var delay = retryDelayMs
+            for (attempt in 1..MAX_ATTEMPTS) {
+                val (status, text) = requestOnce(currentModel, jpegBytes)
+                if (status in 200..299) return parseResult(extractText(text))
+                if (first == null) first = status to text
+                if (status !in RETRYABLE_STATUS) {
+                    // 원래 모델의 오류(키 오류, 한도 초과 등)는 바로 알림.
+                    // 대체 모델이 없는(404) 등의 오류면 원래 오류를 보여줌.
+                    if (currentModel == model) throw AnalysisException(describeHttpError(status, text))
+                    break
+                }
+                if (attempt < MAX_ATTEMPTS) {
+                    Thread.sleep(delay)
+                    delay *= 2
+                }
+            }
         }
-        if (status !in 200..299) throw AnalysisException(describeHttpError(status, text))
-        return parseResult(extractText(text))
+        val (status, text) = first!!
+        throw AnalysisException(describeHttpError(status, text))
+    }
+
+    /**
+     * 한 모델로 한 번 요청합니다. 모델의 "생각" 단계를 꺼서 빠르게 응답받되,
+     * 생각을 끌 수 없는 모델은 400 을 돌려주므로 그때는 설정 없이 한 번 더 보냅니다.
+     */
+    private fun requestOnce(model: String, jpegBytes: ByteArray): Pair<Int, String> {
+        val result = post(model, buildBody(jpegBytes, disableThinking = true))
+        if (result.first == 400) return post(model, buildBody(jpegBytes, disableThinking = false))
+        return result
     }
 
     private fun buildBody(jpegBytes: ByteArray, disableThinking: Boolean): JSONObject {
@@ -69,7 +97,7 @@ class FoodAnalyzer(
     }
 
     /** 요청을 보내고 (HTTP 상태 코드, 응답 본문) 을 돌려줍니다. */
-    private fun post(body: JSONObject): Pair<Int, String> {
+    private fun post(model: String, body: JSONObject): Pair<Int, String> {
         val payload = body.toString().toByteArray(Charsets.UTF_8)
         val connection = (URL("$baseUrl/models/$model:generateContent").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -95,6 +123,15 @@ class FoodAnalyzer(
     companion object {
         /** 항상 최신 Flash 모델을 가리키는 별칭. local.properties 의 GEMINI_MODEL 로 바꿀 수 있습니다. */
         const val DEFAULT_MODEL = "gemini-flash-latest"
+
+        /** 기본 모델이 붐빌 때 대신 쓰는 더 가벼운 모델 */
+        const val FALLBACK_MODEL = "gemini-flash-lite-latest"
+
+        /** 모델마다 최대 시도 횟수 */
+        private const val MAX_ATTEMPTS = 3
+
+        /** 잠시 후 다시 시도하면 될 수 있는 서버 오류 */
+        private val RETRYABLE_STATUS = setOf(500, 502, 503, 504)
 
         private val SYSTEM_PROMPT = """
             당신은 음식 사진을 보고 열량과 영양 성분을 추정하는 영양 분석가입니다.
@@ -161,6 +198,7 @@ class FoodAnalyzer(
             val detail = runCatching { JSONObject(body).getJSONObject("error").getString("message") }.getOrNull()
             return when (status) {
                 429 -> "무료 사용 한도를 초과했습니다. 잠시 후(또는 내일) 다시 시도해 주세요."
+                500, 502, 503, 504 -> "Gemini 서버에 요청이 몰려 있습니다. 1~2분 뒤 다시 시도해 주세요."
                 400, 401, 403 -> "요청이 거부되었습니다. API 키를 확인하세요. (${detail ?: "HTTP $status"})"
                 404 -> "모델을 찾을 수 없습니다. local.properties 의 GEMINI_MODEL 을 확인하세요. (${detail ?: "HTTP $status"})"
                 else -> "서버 오류가 발생했습니다. 잠시 후 다시 시도해 주세요. (${detail ?: "HTTP $status"})"
