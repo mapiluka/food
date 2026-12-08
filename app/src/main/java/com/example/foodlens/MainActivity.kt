@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -36,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -48,19 +50,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
-import androidx.lifecycle.viewmodel.compose.viewModel
 import java.io.File
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
+    private val viewModel: FoodViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
             MaterialTheme {
-                FoodLensScreen()
+                FoodLensScreen(viewModel)
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 자정이 지나 앱으로 돌아오면 "오늘" 기록을 새 날짜로 바꿔 보여주기 위함
+        viewModel.refreshToday()
     }
 }
 
@@ -72,9 +81,11 @@ private fun newPhotoUri(context: Context): Uri {
 }
 
 @Composable
-fun FoodLensScreen(viewModel: FoodViewModel = viewModel()) {
+fun FoodLensScreen(viewModel: FoodViewModel) {
     val context = LocalContext.current
     val state by viewModel.state.collectAsState()
+    val today by viewModel.today.collectAsState()
+    var showGoalDialog by rememberSaveable { mutableStateOf(false) }
     var pendingPhotoUri by rememberSaveable { mutableStateOf<Uri?>(null) }
 
     // 시스템 카메라 앱으로 촬영 (앱 자체에 CAMERA 권한이 필요 없음)
@@ -99,6 +110,8 @@ fun FoodLensScreen(viewModel: FoodViewModel = viewModel()) {
         ) {
             Text("FoodLens", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
 
+            TodaySummaryCard(today, onEditGoal = { showGoalDialog = true })
+
             when (val s = state) {
                 UiState.Idle -> Text(
                     "음식 사진을 찍으면 열량과 영양 성분을 추정해 드립니다.",
@@ -116,6 +129,18 @@ fun FoodLensScreen(viewModel: FoodViewModel = viewModel()) {
                 is UiState.Success -> {
                     Photo(s.photo)
                     ResultView(s.result)
+                    if (s.result.isFood) {
+                        // 새 분석 결과가 나올 때마다 현재 시각 기준 끼니로 초기화
+                        var selectedMeal by remember(s.result) { mutableStateOf(viewModel.suggestedMeal()) }
+                        MealCheckSection(
+                            today = today,
+                            foodKcal = s.result.total.caloriesKcal,
+                            selectedMeal = selectedMeal,
+                            savedAs = s.savedAs,
+                            onSelectMeal = { selectedMeal = it },
+                            onRecord = { viewModel.recordMeal(selectedMeal) },
+                        )
+                    }
                 }
 
                 is UiState.Error -> {
@@ -145,7 +170,17 @@ fun FoodLensScreen(viewModel: FoodViewModel = viewModel()) {
                     },
                 ) { Text("갤러리에서 선택") }
             }
+
+            TodayLogCard(today, onRemove = viewModel::removeMeal)
         }
+    }
+
+    if (showGoalDialog) {
+        GoalDialog(
+            currentGoal = today.goalKcal,
+            onDismiss = { showGoalDialog = false },
+            onSave = viewModel::setDailyGoal,
+        )
     }
 }
 

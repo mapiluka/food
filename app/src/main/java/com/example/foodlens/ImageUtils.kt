@@ -11,7 +11,7 @@ import java.io.IOException
 
 object ImageUtils {
     /** 비전 모델 입력에 충분한 최대 변 길이. 이보다 크면 업로드만 느려지고 정확도 이득이 없습니다. */
-    private const val MAX_EDGE = 1568
+    private const val MAX_EDGE = 1024
 
     /** 사진을 읽어 방향을 바로잡고 MAX_EDGE 이하로 줄인 비트맵을 돌려줍니다. */
     fun loadScaledBitmap(resolver: ContentResolver, uri: Uri): Bitmap {
@@ -41,7 +41,7 @@ object ImageUtils {
 
     fun toJpegBytes(bitmap: Bitmap): ByteArray =
         ByteArrayOutputStream().use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
             out.toByteArray()
         }
 }

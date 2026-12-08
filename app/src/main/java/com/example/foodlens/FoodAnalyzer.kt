@@ -22,7 +22,28 @@ class FoodAnalyzer(
 ) {
 
     fun analyze(jpegBytes: ByteArray): NutritionResult {
-        val body = JSONObject()
+        // 1차: 모델의 "생각" 단계를 꺼서 빠르게 응답받기.
+        // 생각을 끌 수 없는 모델은 400 을 돌려주므로, 그때는 설정 없이 한 번 더 시도합니다.
+        var (status, text) = post(buildBody(jpegBytes, disableThinking = true))
+        if (status == 400) {
+            val retry = post(buildBody(jpegBytes, disableThinking = false))
+            status = retry.first
+            text = retry.second
+        }
+        if (status !in 200..299) throw AnalysisException(describeHttpError(status, text))
+        return parseResult(extractText(text))
+    }
+
+    private fun buildBody(jpegBytes: ByteArray, disableThinking: Boolean): JSONObject {
+        val generationConfig = JSONObject()
+            // 응답을 아래 JSON 스키마로 강제 → 파싱 실패 걱정 없이 바로 화면에 표시
+            .put("responseMimeType", "application/json")
+            .put("responseJsonSchema", JSONObject(RESULT_SCHEMA))
+        if (disableThinking) {
+            generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        }
+
+        return JSONObject()
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT))))
             .put(
                 "contents",
@@ -44,31 +65,28 @@ class FoodAnalyzer(
                         )
                 ),
             )
-            // 응답을 아래 JSON 스키마로 강제 → 파싱 실패 걱정 없이 바로 화면에 표시
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("responseMimeType", "application/json")
-                    .put("responseJsonSchema", JSONObject(RESULT_SCHEMA)),
-            )
+            .put("generationConfig", generationConfig)
+    }
 
+    /** 요청을 보내고 (HTTP 상태 코드, 응답 본문) 을 돌려줍니다. */
+    private fun post(body: JSONObject): Pair<Int, String> {
+        val payload = body.toString().toByteArray(Charsets.UTF_8)
         val connection = (URL("$baseUrl/models/$model:generateContent").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
-            readTimeout = 90_000
+            readTimeout = 120_000
             doOutput = true
+            setFixedLengthStreamingMode(payload.size)
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("x-goog-api-key", apiKey)
         }
         try {
-            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-
+            connection.outputStream.use { it.write(payload) }
             val status = connection.responseCode
             val text = (if (status in 200..299) connection.inputStream else connection.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
                 .orEmpty()
-            if (status !in 200..299) throw AnalysisException(describeHttpError(status, text))
-            return parseResult(extractText(text))
+            return status to text
         } finally {
             connection.disconnect()
         }
