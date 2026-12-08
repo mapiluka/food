@@ -2,6 +2,7 @@ package com.example.foodlens
 
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.Base64
 import org.json.JSONArray
@@ -21,21 +22,28 @@ class FoodAnalyzer(
     private val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta",
     /** 서버가 붐빌 때 다시 시도하기 전 기다리는 시간 (시도할 때마다 2배) */
     private val retryDelayMs: Long = 2_000,
+    /** 기본 모델 응답을 기다리는 최대 시간. 넘으면 가벼운 모델로 넘어갑니다. */
+    private val primaryTimeoutMs: Int = 40_000,
+    /** 가벼운 모델 응답을 기다리는 최대 시간 */
+    private val fallbackTimeoutMs: Int = 60_000,
 ) {
 
     /**
      * 사진을 분석합니다.
      * Gemini 서버가 붐비면(HTTP 500/503) 잠시 기다렸다 다시 시도하고,
-     * 그래도 안 되면 더 가벼운 [FALLBACK_MODEL] 로 한 번 더 시도합니다.
+     * 그래도 안 되거나 응답이 너무 늦으면 더 가벼운 [FALLBACK_MODEL] 로 시도합니다.
      */
     fun analyze(jpegBytes: ByteArray): NutritionResult {
         var first: Pair<Int, String>? = null
         for (currentModel in listOf(model, FALLBACK_MODEL).distinct()) {
             var delay = retryDelayMs
+            val timeoutMs = if (currentModel == model) primaryTimeoutMs else fallbackTimeoutMs
             for (attempt in 1..MAX_ATTEMPTS) {
-                val (status, text) = requestOnce(currentModel, jpegBytes)
+                val (status, text) = requestOnce(currentModel, jpegBytes, timeoutMs)
                 if (status in 200..299) return parseResult(extractText(text))
                 if (first == null) first = status to text
+                // 응답이 너무 늦으면 같은 모델로 또 기다리지 않고 다음(가벼운) 모델로 넘어감
+                if (status == TIMEOUT) break
                 if (status !in RETRYABLE_STATUS) {
                     // 원래 모델의 오류(키 오류, 한도 초과 등)는 바로 알림.
                     // 대체 모델이 없는(404) 등의 오류면 원래 오류를 보여줌.
@@ -56,9 +64,9 @@ class FoodAnalyzer(
      * 한 모델로 한 번 요청합니다. 모델의 "생각" 단계를 꺼서 빠르게 응답받되,
      * 생각을 끌 수 없는 모델은 400 을 돌려주므로 그때는 설정 없이 한 번 더 보냅니다.
      */
-    private fun requestOnce(model: String, jpegBytes: ByteArray): Pair<Int, String> {
-        val result = post(model, buildBody(jpegBytes, disableThinking = true))
-        if (result.first == 400) return post(model, buildBody(jpegBytes, disableThinking = false))
+    private fun requestOnce(model: String, jpegBytes: ByteArray, timeoutMs: Int): Pair<Int, String> {
+        val result = post(model, buildBody(jpegBytes, disableThinking = true), timeoutMs)
+        if (result.first == 400) return post(model, buildBody(jpegBytes, disableThinking = false), timeoutMs)
         return result
     }
 
@@ -96,13 +104,13 @@ class FoodAnalyzer(
             .put("generationConfig", generationConfig)
     }
 
-    /** 요청을 보내고 (HTTP 상태 코드, 응답 본문) 을 돌려줍니다. */
-    private fun post(model: String, body: JSONObject): Pair<Int, String> {
+    /** 요청을 보내고 (HTTP 상태 코드, 응답 본문) 을 돌려줍니다. 시간 초과면 상태 코드는 [TIMEOUT]. */
+    private fun post(model: String, body: JSONObject, timeoutMs: Int): Pair<Int, String> {
         val payload = body.toString().toByteArray(Charsets.UTF_8)
         val connection = (URL("$baseUrl/models/$model:generateContent").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
-            readTimeout = 120_000
+            readTimeout = timeoutMs
             doOutput = true
             setFixedLengthStreamingMode(payload.size)
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
@@ -115,6 +123,8 @@ class FoodAnalyzer(
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
                 .orEmpty()
             return status to text
+        } catch (e: SocketTimeoutException) {
+            return TIMEOUT to ""
         } finally {
             connection.disconnect()
         }
@@ -132,6 +142,9 @@ class FoodAnalyzer(
 
         /** 잠시 후 다시 시도하면 될 수 있는 서버 오류 */
         private val RETRYABLE_STATUS = setOf(500, 502, 503, 504)
+
+        /** 응답 시간 초과를 나타내는 내부용 상태 코드 */
+        private const val TIMEOUT = -1
 
         private val SYSTEM_PROMPT = """
             당신은 음식 사진을 보고 열량과 영양 성분을 추정하는 영양 분석가입니다.
@@ -197,6 +210,7 @@ class FoodAnalyzer(
         private fun describeHttpError(status: Int, body: String): String {
             val detail = runCatching { JSONObject(body).getJSONObject("error").getString("message") }.getOrNull()
             return when (status) {
+                TIMEOUT -> "Gemini 서버 응답이 너무 늦습니다. 1~2분 뒤 다시 시도해 주세요."
                 429 -> "무료 사용 한도를 초과했습니다. 잠시 후(또는 내일) 다시 시도해 주세요."
                 500, 502, 503, 504 -> "Gemini 서버에 요청이 몰려 있습니다. 1~2분 뒤 다시 시도해 주세요."
                 400, 401, 403 -> "요청이 거부되었습니다. API 키를 확인하세요. (${detail ?: "HTTP $status"})"

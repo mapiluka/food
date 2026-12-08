@@ -52,5 +52,5 @@
 - 결과는 사진만 보고 낸 **추정치**이고, 판정은 열량만 비교한 참고용입니다. 의학적 조언이 아닙니다.
 - 무료 등급은 분당·하루 요청 횟수 제한이 있습니다.
 - 응답이 느리면 `local.properties`에 `GEMINI_MODEL=gemini-flash-lite-latest`를 추가해 더 가벼운 모델을 쓸 수 있습니다.
-- Gemini 서버가 붐비면(HTTP 503) 자동으로 두 번 더 시도하고, 그래도 안 되면 `gemini-flash-lite-latest` 모델로 한 번 더 시도합니다.
+- Gemini 서버가 붐비면(HTTP 503) 자동으로 두 번 더 시도하고, 그래도 안 되거나 40초 안에 답이 없으면 더 빠른 `gemini-flash-lite-latest` 모델로 시도합니다.
 - `local.properties`에는 API 키가 들어 있으니 제출하거나 GitHub에 올리지 마세요.
