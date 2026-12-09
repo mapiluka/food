@@ -3,7 +3,7 @@
 음식 사진을 찍으면 AI가 **열량과 영양 성분**을 추정하고, 아침·점심·저녁으로 기록하면서
 **이 음식을 먹어도 하루 목표 열량을 넘지 않는지** 바로 알려주는 안드로이드 앱입니다.
 
-- 📑 **발표 자료**: [docs/FoodLens_presentation.pdf](docs/FoodLens_presentation.pdf)
+- 📑 **발표 자료**: [PowerPoint (FoodLens_presentation.pptx)](docs/FoodLens_presentation.pptx) · [PDF로 바로 보기](docs/FoodLens_presentation.pdf)
 - 💻 **소스 코드**: [app/src/main/java/com/example/foodlens](app/src/main/java/com/example/foodlens)
 
 ## 만든 이유
