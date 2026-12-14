@@ -4,6 +4,7 @@
 **이 음식을 먹어도 하루 목표 열량을 넘지 않는지** 바로 알려주는 안드로이드 앱입니다.
 
 - 📑 **발표 자료**: [PowerPoint (FoodLens_presentation.pptx)](docs/FoodLens_presentation.pptx) · [PDF로 바로 보기](docs/FoodLens_presentation.pdf)
+  - 8번 슬라이드의 실행 영상(약 35초)은 PowerPoint 파일에서 재생됩니다. PDF에는 영상 첫 화면만 보입니다.
 - 💻 **소스 코드**: [app/src/main/java/com/example/foodlens](app/src/main/java/com/example/foodlens)
 
 ## 만든 이유
